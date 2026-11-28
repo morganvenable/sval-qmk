@@ -22,6 +22,8 @@ static inline bool initiate_transaction(uint8_t transaction_id);
 #    include "transaction_id_define.h"
 void          serial_transport_set_timeout_ms(uint32_t ms); // serial_vendor.c
 void          serial_transport_rx_idle(void);               // serial_vendor.c: stop the receive DMA
+void          serial_transport_rx_dma_begin(void);          // serial_vendor.c: the slave's buffer by DMA
+void          serial_transport_rx_dma_end(void);
 volatile bool serial_transport_short_rpc;
 #    ifndef SERIAL_USART_TIMEOUT
 #        define SERIAL_USART_TIMEOUT 20 // as serial_usart.h
@@ -134,7 +136,14 @@ static inline bool react_to_transaction(void) {
     /* Send back the handshake which is XORed as a simple checksum,
      to signal that the slave is ready to receive possible transaction buffers  */
     transaction_id ^= NUM_TOTAL_TRANSACTIONS;
+#if defined(SERIAL_PIO_RX_DMA)
+    // The buffer that follows the handshake comes by DMA (serial_vendor.c).
+    if (transaction->initiator2target_buffer_size) serial_transport_rx_dma_begin();
+#endif
     if (unlikely(!serial_transport_send(&transaction_id, sizeof(transaction_id)))) {
+#if defined(SERIAL_PIO_RX_DMA)
+        serial_transport_rx_dma_end();
+#endif
         SVAL_SLAVE_FAIL(1);
         return false;
     }
@@ -144,7 +153,11 @@ static inline bool react_to_transaction(void) {
 #if defined(SERIAL_PIO_RX_DMA)
         serial_transport_set_timeout_ms(SERIAL_USART_SHORT_TIMEOUT);
 #endif
-        if (unlikely(!serial_transport_receive(split_trans_initiator2target_buffer(transaction), transaction->initiator2target_buffer_size))) {
+        bool got = serial_transport_receive(split_trans_initiator2target_buffer(transaction), transaction->initiator2target_buffer_size);
+#if defined(SERIAL_PIO_RX_DMA)
+        serial_transport_rx_dma_end();
+#endif
+        if (unlikely(!got)) {
             SVAL_SLAVE_FAIL(2);
             return false;
         }

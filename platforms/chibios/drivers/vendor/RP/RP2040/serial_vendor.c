@@ -100,8 +100,11 @@ thread_reference_t rx_thread        = NULL;
 // interrupt or thread wake is needed per byte, and an interrupt or thread
 // that is late no longer overflows the 8-byte FIFO (which lost bits and
 // failed the transaction). The receive waits for its bytes with its own
-// deadline. The slave keeps the interrupt receive: its high-priority thread
-// drains in time, and it waits for a transaction with no deadline.
+// deadline. The slave waits for a transaction's first byte by interrupt (with
+// no deadline), and takes the master's buffer that follows by DMA too
+// (serial_transport_rx_dma_begin/end): at a low clk_sys (deep idle's low clock)
+// its thread woke more than 80 us after a byte, the 8-byte FIFO's time at
+// 1 Mbaud, and buffers longer than the FIFO (the presence ping) lost bytes.
 #    include "hardware/structs/timer.h"
 static bool                    rx_dma_on = false;
 static const rp_dma_channel_t* rx_dma;
@@ -114,6 +117,12 @@ static uint32_t                rx_ring_read; // bytes taken since the channel st
 #        define RP_DMA_PRIORITY_SERIAL_RX 3
 #    endif
 static volatile bool rx_dma_error = false; // a framing or break error since the receive started
+static bool          rx_dma_slave = false; // the slave: DMA only for a buffer, between begin and end
+// The slave: bytes the channel took after the buffer, before it stopped (the
+// master's next transaction ID follows a buffer at once). The next interrupt
+// receive takes them first.
+static uint8_t rx_carry[8];
+static uint8_t rx_carry_n, rx_carry_i;
 #endif
 // The receive deadline in force (Svalboard: per transaction, serial_protocol.c).
 static uint32_t rx_timeout_ms = SERIAL_USART_TIMEOUT;
@@ -246,12 +255,49 @@ void serial_transport_rx_idle(void) {
 #endif
 }
 
+// The slave: the master's buffer comes by DMA. Begin before the handshake goes
+// out (the master sends the buffer only after it), end straight after the
+// buffer, before any slave callback (the updater programs flash only with no
+// DMA channel busy). Between transactions the slave waits by interrupt.
+void serial_transport_rx_dma_begin(void) {
+#if defined(SERIAL_PIO_RX_DMA)
+    if (!rx_dma_slave) return;
+    rx_carry_n = 0;
+    rx_dma_start();
+    rx_dma_on = true;
+#endif
+}
+
+void serial_transport_rx_dma_end(void) {
+#if defined(SERIAL_PIO_RX_DMA)
+    if (!rx_dma_slave || !rx_dma_on) return;
+    // Stop new reads, let one already issued land, then keep what came after
+    // the buffer: the master sends its next transaction's ID straight after a
+    // buffer, often before this runs. Bytes still in the FIFO stay there for
+    // the interrupt receive, after these.
+    dmaChannelSuspendX(rx_dma);
+    for (volatile int i = 0; i < 4; i++) {
+    }
+    uint32_t written = RX_DMA_COUNT - rx_dma->channel->TRANS_COUNT;
+    uint32_t extra   = written - rx_ring_read;
+    if (extra > sizeof(rx_carry)) extra = sizeof(rx_carry);
+    for (uint32_t i = 0; i < extra; i++) rx_carry[i] = rx_ring[(rx_ring_read + i) & 0xFFU];
+    rx_carry_n = (uint8_t)extra;
+    rx_carry_i = 0;
+    dmaChannelDisableX(rx_dma);
+    rx_dma_on = false;
+#endif
+}
+
 inline void serial_transport_driver_clear(void) {
 #if defined(SERIAL_PIO_RX_DMA)
     if (rx_dma_on) {
         rx_dma_start();
         return;
     }
+#endif
+#if defined(SERIAL_PIO_RX_DMA)
+    rx_carry_n = 0;
 #endif
     osalSysLock();
     while (!pio_sm_is_rx_fifo_empty(pio, rx_state_machine)) {
@@ -403,6 +449,13 @@ static inline bool receive_impl(uint8_t* destination, const size_t size, sysinte
     if (rx_dma_on) return receive_dma(destination, size, timeout == TIME_INFINITE);
 #endif
     size_t read = 0U;
+#if defined(SERIAL_PIO_RX_DMA)
+    while (rx_carry_n && read < size) {
+        *destination++ = rx_carry[rx_carry_i++];
+        rx_carry_n--;
+        read++;
+    }
+#endif
 
     while (read < size) {
         msg_t msg = sync_rx(timeout);
@@ -661,4 +714,8 @@ void serial_transport_driver_slave_init(void) {
 #endif
 
     pio_init(tx_pin, rx_pin);
+#if defined(SERIAL_PIO_RX_DMA)
+    if (!rx_dma) rx_dma = dmaChannelAlloc(RP_DMA_CHANNEL_ID_ANY, RP_DMA_PRIORITY_SERIAL_RX, NULL, NULL);
+    rx_dma_slave = rx_dma != NULL; // rx_dma_on stays false: interrupt wait until a buffer
+#endif
 }
